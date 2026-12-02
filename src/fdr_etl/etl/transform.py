@@ -7,7 +7,12 @@ import psycopg
 from sqlalchemy import create_engine, text
 
 from fdr_etl.etl.besoin_renouvellement import run_renewal_pipeline
-from fdr_etl.etl.sql_queries import get_geom_cast_query, get_transformation_queries
+from fdr_etl.etl.sql_queries import (
+    REPARATION_FILTER_PARAMS,
+    get_geom_cast_query,
+    get_reparation_filter,
+    get_transformation_queries,
+)
 from fdr_etl.etl.stats_engine import execute_statistical_pipeline
 
 logger = logging.getLogger(__name__)
@@ -86,7 +91,10 @@ def run_transformations(db_url: str, import_id: str):
                 )
                 cur.execute("ALTER TABLE aep_canalisation ADD COLUMN ddp_ens TEXT;")
                 cur.execute(
-                    "ALTER TABLE aep_reparation ADD COLUMN IF NOT EXISTS supportincident_auto TEXT;"
+                    "ALTER TABLE aep_reparation ADD COLUMN IF NOT EXISTS canalisation_fid TEXT;"
+                )
+                cur.execute(
+                    "ALTER TABLE aep_reparation DROP COLUMN IF EXISTS supportincident_auto;"
                 )
 
                 logger.info(
@@ -161,7 +169,23 @@ def run_transformations(db_url: str, import_id: str):
                     "⚡ [Index] Création de l'index sur la nouvelle colonne de liaison..."
                 )
                 cur.execute(
-                    "CREATE INDEX IF NOT EXISTS idx_rep_support_auto ON aep_reparation(supportincident_auto);"
+                    "CREATE INDEX IF NOT EXISTS idx_rep_canalisation_fid ON aep_reparation(file_id, canalisation_fid);"
+                )
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_cana_file_fid ON aep_canalisation(file_id, fid);"
+                )
+
+                # Bilan du rattachement des réparations
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FILTER (WHERE canalisation_fid IS NOT NULL), COUNT(*)
+                    FROM aep_reparation WHERE file_id = %s
+                """,
+                    [import_id_str],
+                )
+                n_rattachees, n_total = cur.fetchone()
+                logger.info(
+                    f"🔗 Réparations rattachées à un tronçon : {n_rattachees} sur {n_total}"
                 )
                 conn.commit()
 
@@ -217,13 +241,14 @@ def run_transformations(db_url: str, import_id: str):
         nb_annees_indiv = get_observation_period(engine, import_id_str)
         logger.info(f"📅 Période INDIVIDUELLE : {nb_annees_indiv:.1f} ans")
 
-        query_indiv = text("""
+        query_indiv = text(f"""
             WITH current_reparations AS (
-                SELECT supportincident_auto, COUNT(*) as cnt
-                FROM aep_reparation
-                WHERE file_id = :import_id
-                  AND supportincident_auto IS NOT NULL
-                GROUP BY supportincident_auto
+                SELECT r.canalisation_fid, COUNT(*) as cnt
+                FROM aep_reparation r
+                WHERE r.file_id = :import_id
+                  AND r.canalisation_fid IS NOT NULL
+                  AND {get_reparation_filter("r")}
+                GROUP BY r.canalisation_fid
             )
             SELECT
                 c.date_pose,
@@ -233,7 +258,7 @@ def run_transformations(db_url: str, import_id: str):
                 ST_Length(c.geom) / 1000.0 as longueur_km,
                 COALESCE(r.cnt, 0) as nb_casses
             FROM aep_canalisation c
-            LEFT JOIN current_reparations r ON r.supportincident_auto = c.id_aep_canalisation
+            LEFT JOIN current_reparations r ON r.canalisation_fid = c.fid
             WHERE c.file_id = :import_id
               AND c.type_reseau = 'aep'
               AND (c.fictif IS NULL OR LOWER(TRIM(c.fictif)) NOT IN ('1', 'true', 'vrai'))
@@ -245,7 +270,10 @@ def run_transformations(db_url: str, import_id: str):
 
         chunks = []
         for chunk in pd.read_sql(
-            query_indiv, engine, params={"import_id": import_id_str}, chunksize=25000
+            query_indiv,
+            engine,
+            params={"import_id": import_id_str, **REPARATION_FILTER_PARAMS},
+            chunksize=25000,
         ):
             chunks.append(chunk)
 
@@ -253,6 +281,26 @@ def run_transformations(db_url: str, import_id: str):
         logger.info(
             f"[{nom_coll}] Extraction SQL de {len(df_raw_indiv)} lignes réussie en {time.time() - start_load:.3f}s"
         )
+
+        # Garde-fou : une réparation ne peut pas être comptée plus d'une fois
+        with engine.connect() as connection:
+            n_reparations = connection.execute(
+                text(f"""
+                SELECT COUNT(*) FROM aep_reparation r
+                WHERE r.file_id = :import_id
+                  AND r.canalisation_fid IS NOT NULL
+                  AND {get_reparation_filter("r")}
+            """),
+                {"import_id": import_id_str, **REPARATION_FILTER_PARAMS},
+            ).scalar()
+        n_casses = int(df_raw_indiv["nb_casses"].sum())
+        logger.info(
+            f"[{nom_coll}] Casses comptées : {n_casses} (réparations retenues : {n_reparations})"
+        )
+        if n_casses > n_reparations:
+            raise RuntimeError(
+                f"Incohérence : {n_casses} casses comptées pour {n_reparations} réparations retenues "
+            )
 
         df_patrimoine_indiv, df_croise_indiv, metadata_indiv = (
             execute_statistical_pipeline(df_raw_indiv, nom_coll, nb_annees_indiv)
@@ -375,15 +423,17 @@ def run_transformations(db_url: str, import_id: str):
             nb_annees_global = get_observation_period(engine)
             logger.info(f"📅 Période GLOBALE : {nb_annees_global:.1f} ans")
 
-            query_global = text("""
+            # Jointure sur (file_id, identifiant)
+            query_global = text(f"""
                 WITH global_reparations AS (
-                    SELECT r.supportincident_auto, COUNT(*) as cnt
+                    SELECT r.file_id, r.canalisation_fid, COUNT(*) as cnt
                     FROM aep_reparation r
                     INNER JOIN imports_metadata m ON r.file_id = m.file_id::text
-                    WHERE r.supportincident_auto IS NOT NULL
+                    WHERE r.canalisation_fid IS NOT NULL
                       AND m.status = 'active'
                       AND m.permissivity_level = ANY(:allowed_levels)
-                    GROUP BY r.supportincident_auto
+                      AND {get_reparation_filter("r")}
+                    GROUP BY r.file_id, r.canalisation_fid
                 )
                 SELECT
                     c.date_pose,
@@ -394,7 +444,9 @@ def run_transformations(db_url: str, import_id: str):
                     COALESCE(r.cnt, 0) as nb_casses
                 FROM aep_canalisation c
                 INNER JOIN imports_metadata m ON c.file_id = m.file_id::text
-                LEFT JOIN global_reparations r ON r.supportincident_auto = c.id_aep_canalisation
+                LEFT JOIN global_reparations r
+                       ON r.canalisation_fid = c.fid
+                      AND r.file_id = c.file_id
                 WHERE m.status = 'active'
                   AND m.permissivity_level = ANY(:allowed_levels)
                   AND c.type_reseau = 'aep'
@@ -408,7 +460,10 @@ def run_transformations(db_url: str, import_id: str):
             for chunk in pd.read_sql(
                 query_global,
                 engine,
-                params={"allowed_levels": list(GLOBAL_STATS_ALLOWED_LEVELS)},
+                params={
+                    "allowed_levels": list(GLOBAL_STATS_ALLOWED_LEVELS),
+                    **REPARATION_FILTER_PARAMS,
+                },
                 chunksize=25000,
             ):
                 chunks_global.append(chunk)

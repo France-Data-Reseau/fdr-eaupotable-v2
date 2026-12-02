@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """
 Configuration des matériaux pour le calcul du besoin de renouvellement.
 Mapping des codes vers familles, ESL (durée de vie) et paramètres de forme Weibull.
@@ -169,3 +170,10 @@ DEFAULT_SHAPE = {
 # Taux d'inflation annuel appliqué aux coûts futurs de renouvellement
 # (moyenne des 10 dernières années). Lu aussi par build_superset_bundle.py pour les textes.
 TAUX_INFLATION = 0.0192
+# Réparations comptées comme « casses » de canalisation (taux de casse, besoin de renouvellement)
+# - emplacement : Branchement, Fontainerie, Robinetterie et Autre sont exclus.
+#   Une valeur vide (NULL) est traitée comme « Indéterminé ».
+# - causeProbable : une dégradation par un tiers (travaux, accident) ne reflète pas l'état de la conduite.
+#   Une valeur vide (NULL) est conservée.
+EMPLACEMENTS_CASSE = ["Canalisation", "Indéterminé"]
+CAUSES_EXCLUES = ["Tiers"]
