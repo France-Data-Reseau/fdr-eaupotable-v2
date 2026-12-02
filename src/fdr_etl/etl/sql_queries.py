@@ -1,3 +1,23 @@
+from fdr_etl.etl.material_config import CAUSES_EXCLUES, EMPLACEMENTS_CASSE
+
+REPARATION_FILTER_PARAMS = {
+    "emplacements_casse": list(EMPLACEMENTS_CASSE),
+    "causes_exclues": list(CAUSES_EXCLUES),
+}
+
+
+def get_reparation_filter(alias: str = "r") -> str:
+    """
+    Condition SQL des réparations comptées comme casses de canalisation.
+    Définie une seule fois pour transform.py (stats individuelles et globales)
+    et besoin_renouvellement.py. Paramètres : REPARATION_FILTER_PARAMS.
+    """
+    return (
+        f"COALESCE({alias}.emplacement, 'Indéterminé') = ANY(:emplacements_casse)\n"
+        f"      AND COALESCE({alias}.\"causeProbable\", '') <> ALL(:causes_exclues)"
+    )
+
+
 def get_geom_cast_query(
     table_name: str, geom_type: str, import_id_str: str, target_srid: int = 2154
 ) -> list[str]:
@@ -126,20 +146,22 @@ def get_transformation_queries(import_id_str: str) -> dict:
             END
             WHERE file_id = '{import_id_str}';
         """,
-        "Jointure Spatiale - Étape 1/3 : Calcul des correspondances": f"""
+        "Jointure Spatiale - Étape 1/4 : Calcul des correspondances": f"""
             DROP TABLE IF EXISTS tmp_jointure_reparation;
             
             ANALYZE aep_canalisation;
             ANALYZE aep_reparation;
 
+            UPDATE aep_reparation SET canalisation_fid = NULL WHERE file_id = '{import_id_str}';            
+
             CREATE UNLOGGED TABLE tmp_jointure_reparation AS
             SELECT 
                 r.fid as rid, 
-                c.id_aep_canalisation as cid,
+                c.fid as cfid,
                 c.materiau as c_materiau
             FROM aep_reparation r
             LEFT JOIN LATERAL (
-                SELECT id_aep_canalisation, materiau
+                SELECT fid, materiau
                 FROM aep_canalisation
                 WHERE file_id = '{import_id_str}'          
                   AND geom IS NOT NULL
@@ -152,19 +174,13 @@ def get_transformation_queries(import_id_str: str) -> dict:
             WHERE r.file_id = '{import_id_str}'
               AND r.geom IS NOT NULL;
         """,
-        "Jointure Spatiale - Étape 2/3 : Indexation de la Table Temp": """
+        "Jointure Spatiale - Étape 2/4 : Indexation de la Table Temp": """
             CREATE INDEX idx_tmp_jointure_rid ON tmp_jointure_reparation(rid);
         """,
-        "Jointure Spatiale - Étape 3/3 : Application de l'UPDATE final": f"""
+        "Jointure Spatiale - Étape 3/4 : Application de l'UPDATE final": f"""
             UPDATE aep_reparation r
             SET 
-                supportincident_auto = CASE 
-                    WHEN r."supportIncident" IS NULL 
-                         OR TRIM(r."supportIncident") = '' 
-                         OR LOWER(TRIM(r."supportIncident")) IN ('none', 'null', 'nan')
-                    THEN link.cid 
-                    ELSE TRIM(r."supportIncident") 
-                END,
+                canalisation_fid = link.cfid,
                 
                 materiau = CASE 
                     WHEN (r.materiau IS NULL OR TRIM(r.materiau) = '' OR r.materiau ILIKE 'indetermine%')
@@ -177,4 +193,24 @@ def get_transformation_queries(import_id_str: str) -> dict:
               
             DROP TABLE IF EXISTS tmp_jointure_reparation;
         """,
+        # Rattachement UNIQUE de chaque réparation à un tronçon (clé : fid, unique).
+        # supportIncident n'est utilisé que s'il désigne exactement UN tronçon ;
+        # un identifiant vide, inconnu ou partagé garde le tronçon le plus proche
+        # calculé à l'étape 3. Ainsi une réparation compte au plus une fois,
+        # quels que soient les doublons d'id_aep_canalisation.
+        "Jointure Spatiale - Étape 4/4 : Rattachement unique par fid": f"""
+            WITH ids_uniques AS (
+                SELECT TRIM(id_aep_canalisation) AS id_canal, MIN(fid) AS fid
+                FROM aep_canalisation
+                WHERE file_id = '{import_id_str}'
+                    AND NULLIF(TRIM(id_aep_canalisation), '') IS NOT NULL
+                GROUP BY TRIM(id_aep_canalisation)
+                HAVING COUNT(*) = 1
+            )
+            UPDATE aep_reparation r
+            SET canalisation_fid = u.fid
+            FROM ids_uniques u
+            WHERE r.file_id = '{import_id_str}'
+                AND TRIM(r."supportIncident") = u.id_canal;
+         """,
     }

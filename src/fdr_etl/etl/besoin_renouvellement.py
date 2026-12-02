@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """
 Module de calcul du besoin de renouvellement des canalisations.
 Projection du besoin théorique (Weibull) + rattrapage du backlog lissé.
@@ -18,6 +19,7 @@ from fdr_etl.etl.material_config import (
     DICT_MAT_FAMILY,
     TAUX_INFLATION,
 )
+from fdr_etl.etl.sql_queries import REPARATION_FILTER_PARAMS, get_reparation_filter
 
 logger = logging.getLogger(__name__)
 
@@ -28,14 +30,19 @@ def weibull_cumulative(t, shape: float, scale: float):
 
 def get_historic_start_year(engine, import_id_str: str) -> int:
     """Année de début de l'historique fiable des réparations."""
-    query = text("""
+    query = text(f"""
         SELECT MIN(EXTRACT(YEAR FROM r."dateIntervention"::timestamp)) as min_year
         FROM aep_reparation r
-        INNER JOIN aep_canalisation c ON r.supportincident_auto = c.id_aep_canalisation
+        INNER JOIN aep_canalisation c
+                ON r.canalisation_fid = c.fid
+               AND r.file_id = c.file_id
         WHERE c.file_id = :import_id AND r."dateIntervention" IS NOT NULL
+          AND {get_reparation_filter("r")}
     """)
     with engine.connect() as conn:
-        result = conn.execute(query, {"import_id": import_id_str}).scalar()
+        result = conn.execute(
+            query, {"import_id": import_id_str, **REPARATION_FILTER_PARAMS}
+        ).scalar()
     if result and result > 1900:
         logger.info(f"📅 Année de début d'observation : {int(result)}")
         return int(result)
@@ -45,7 +52,7 @@ def get_historic_start_year(engine, import_id_str: str) -> int:
 
 def get_pipe_data_for_renewal(engine, import_id_str: str) -> pd.DataFrame:
     """Récupère les données canalisations pour un import."""
-    query = text("""
+    query = text(f"""
         SELECT
             c.id_aep_canalisation,
             c.materiau,
@@ -61,15 +68,21 @@ def get_pipe_data_for_renewal(engine, import_id_str: str) -> pd.DataFrame:
         FROM aep_canalisation c
         LEFT JOIN (
             SELECT
-                r.supportincident_auto,
+                r.file_id,
+                r.canalisation_fid,
                 COUNT(*) as cnt,
                 MIN(EXTRACT(YEAR FROM r."dateIntervention"::timestamp)) as annee_1ere_casse
             FROM aep_reparation r
-            INNER JOIN aep_canalisation rc ON r.supportincident_auto = rc.id_aep_canalisation
-            WHERE r."dateIntervention" IS NOT NULL
+            INNER JOIN aep_canalisation rc
+                     ON r.canalisation_fid = rc.fid
+                   AND r.file_id = rc.file_id
+            WHERE r.file_id = :import_id
+              AND r."dateIntervention" IS NOT NULL
               AND EXTRACT(YEAR FROM r."dateIntervention"::timestamp) >= rc.date_pose
-            GROUP BY r.supportincident_auto
-        ) r ON r.supportincident_auto = c.id_aep_canalisation
+              AND {get_reparation_filter("r")}
+            GROUP BY r.file_id, r.canalisation_fid
+        ) r ON r.canalisation_fid = c.fid
+           AND r.file_id = c.file_id
         WHERE c.type_reseau = 'aep'
           AND (c.fictif IS NULL OR LOWER(TRIM(c.fictif)) NOT IN ('1', 'true', 'vrai'))
           AND c.etat_service = 'en_service'
@@ -80,7 +93,9 @@ def get_pipe_data_for_renewal(engine, import_id_str: str) -> pd.DataFrame:
           AND ST_Length(c.geom) > 0
           AND c.file_id = :import_id
     """)
-    df = pd.read_sql(query, engine, params={"import_id": import_id_str})
+    df = pd.read_sql(
+        query, engine, params={"import_id": import_id_str, **REPARATION_FILTER_PARAMS}
+    )
 
     valides = np.isfinite(df["longueur_km"].to_numpy(dtype=float)) & (
         df["longueur_km"] > 0
@@ -95,16 +110,33 @@ def get_pipe_data_for_renewal(engine, import_id_str: str) -> pd.DataFrame:
 def calculate_base_projections(df_pipes, esl_dict, shape_dict, horizon_years=120):
     """
     Calcule les projections de besoin théorique (sans rattrapage).
-    Retourne (df_annual, df_details, backlog_km, backlog_euro)
+
+    Le besoin d'une année ne dépend, pour un matériau donné, que de l'âge du tronçon
+    (année - date de pose). On agrège donc d'abord le linéaire et le coût de base par
+    année de pose, puis on applique la loi de Weibull à ces agrégats :
+
+        besoin[a] = Σ_tronçons L_p · P(a − pose_p) = Σ_années de pose L(y) · P(a − y)
+
+    Le résultat est mathématiquement identique au calcul tronçon par tronçon, mais :
+        - temps   : O(n + U·A) au lieu de O(n·A)
+        - mémoire : O(U·A)     au lieu de O(n·A)
+    avec n = nb de tronçons, U = nb d'années de pose distinctes,
+    A = nb d'années projetées. La mémoire ne dépend plus de la taille du réseau.
+    (réduite à quelques dizaines de Mo au lieu de plusieurs Go)
+
+    Retourne (df_annual, backlog_km, backlog_euro).
     """
     current_year = datetime.now().year
     raw_max_esl = max(esl_dict.values(), default=100)
     max_esl = min(raw_max_esl, 200)
     start_year = max(current_year - int(max_esl * 1.5), 1900)
     years = np.arange(start_year, current_year + horizon_years + 1)
+    inflation = (1 + TAUX_INFLATION) ** np.maximum(0, years - current_year)
+    is_past = years < current_year
 
     agg_records = []
-    detail_records = []
+    backlog_m = 0.0
+    backlog_euro = 0.0
 
     for materiau, df_mat in df_pipes.groupby("materiau"):
         shape = shape_dict.get(materiau, 2.0)
@@ -113,53 +145,60 @@ def calculate_base_projections(df_pipes, esl_dict, shape_dict, horizon_years=120
             logger.warning(f"Scale invalide {materiau}: {scale} -> 70")
             scale, shape = 70.0, 2.0
 
-        inst_years = df_mat["date_pose"].values
-        lengths_km = df_mat["longueur_km"].values
-        diameters = df_mat["diametre_num"].fillna(100).values
-        file_ids = df_mat["file_id"].values
+        inst_years = pd.to_numeric(df_mat["date_pose"], errors="coerce").to_numpy(
+            dtype=float
+        )
+        lengths_m = (
+            pd.to_numeric(df_mat["longueur_km"], errors="coerce").to_numpy(dtype=float)
+            * 1000.0
+        )
+        diameters = (
+            pd.to_numeric(df_mat["diametre_num"], errors="coerce")
+            .fillna(100)
+            .to_numpy(dtype=float)
+        )
+        cost_per_m = 0.0004 * diameters**2 + 0.4579 * diameters + 248.6
 
-        t_matrix = years[np.newaxis, :] - inst_years[:, np.newaxis]
-        t_matrix = np.clip(t_matrix, 0, None)
-        t_prev = np.clip(t_matrix - 1, 0, None)
-        prob_matrix = weibull_cumulative(t_matrix, shape, scale) - weibull_cumulative(
-            t_prev, shape, scale
+        valid = np.isfinite(inst_years) & np.isfinite(lengths_m)
+        if not valid.any():
+            continue
+
+        # Agrégation par année de pose : O(n)
+        pose_years, inv = np.unique(inst_years[valid], return_inverse=True)
+        length_by_pose = np.bincount(
+            inv, weights=lengths_m[valid], minlength=pose_years.size
+        )
+        cost_by_pose = np.bincount(
+            inv, weights=(lengths_m * cost_per_m)[valid], minlength=pose_years.size
         )
 
-        cost_per_m = 0.0004 * diameters**2 + 0.4579 * diameters + 248.6
-        inflation = (1 + TAUX_INFLATION) ** np.maximum(0, years - current_year)
+        # Probabilité de renouvellement par (année de pose × année projetée) : O(U·A)
+        t = np.clip(years[np.newaxis, :] - pose_years[:, np.newaxis], 0, None)
+        prob = weibull_cumulative(t, shape, scale) - weibull_cumulative(
+            np.clip(t - 1, 0, None), shape, scale
+        )
 
-        renewal_m = lengths_km[:, np.newaxis] * prob_matrix * 1000
-        cost_mat = renewal_m * cost_per_m[:, np.newaxis] * inflation[np.newaxis, :]
+        # Projection annuelle : produit matrice-vecteur
+        besoin_m = length_by_pose @ prob
+        cout_euro = (cost_by_pose @ prob) * inflation
 
         agg_records.append(
             pd.DataFrame(
                 {
                     "annee": years,
                     "categorie_materiau": DICT_MAT_FAMILY.get(materiau, "Indéterminé"),
-                    "besoin_m": renewal_m.sum(axis=0),
-                    "cout_euro": cost_mat.sum(axis=0),
+                    "besoin_m": besoin_m,
+                    "cout_euro": cout_euro,
                 }
             )
         )
 
-        pipe_idx, year_idx = np.where(renewal_m > 0.01)
-        if len(pipe_idx):
-            detail_records.append(
-                pd.DataFrame(
-                    {
-                        "annee": years[year_idx],
-                        "materiau": materiau,
-                        "categorie_materiau": DICT_MAT_FAMILY.get(
-                            materiau, "Indéterminé"
-                        ),
-                        "dia_ens": df_mat["dia_ens"].values[pipe_idx],
-                        "ddp_ens": df_mat["ddp_ens"].values[pipe_idx],
-                        "besoin_m": renewal_m[pipe_idx, year_idx],
-                        "cout_euro": cost_mat[pipe_idx, year_idx],
-                        "file_id": file_ids[pipe_idx],
-                    }
-                )
-            )
+        # Backlog = besoin théorique des années passées non encore renouvelé
+        backlog_m += besoin_m[is_past].sum()
+        backlog_euro += cout_euro[is_past].sum()
+
+    if not agg_records:
+        return pd.DataFrame(), 0.0, 0.0
 
     df_annual = (
         pd.concat(agg_records)
@@ -172,19 +211,7 @@ def calculate_base_projections(df_pipes, esl_dict, shape_dict, horizon_years=120
     )
     df_annual["besoin_km"] = df_annual["besoin_km"] / 1000
 
-    df_details = (
-        pd.concat(detail_records).reset_index(drop=True)
-        if detail_records
-        else pd.DataFrame()
-    )
-
-    # Backlog (années passées)
-    current_year = datetime.now().year
-    df_backlog = df_details[df_details["annee"] < current_year]
-    backlog_km = df_backlog["besoin_m"].sum() / 1000 if not df_backlog.empty else 0
-    backlog_euro = df_backlog["cout_euro"].sum() if not df_backlog.empty else 0
-
-    return df_annual, df_details, backlog_km, backlog_euro
+    return df_annual, backlog_m / 1000, backlog_euro
 
 
 def apply_catchup(df_annual_global, backlog_km, catchup_years, total_length_km):
@@ -303,13 +330,17 @@ def run_renewal_pipeline(
                 f"   {mat:<15} -> shape={shape_dict.get(mat, 2.0):.2f}, scale={esl_dict.get(mat, 70):.0f} ans"
             )
 
-        # Projection de base (détail par catégorie)
-        df_base, df_details, backlog_km, backlog_euro = calculate_base_projections(
+        # Projection de base (agrégée par année et catégorie de matériau)
+        df_base, backlog_km, backlog_euro = calculate_base_projections(
             df_pipes, esl_dict, shape_dict, horizon_years
         )
+        del df_pipes  # libère le DataFrame des tronçons
         if df_base.empty:
             logger.warning("Aucune projection")
             return {}
+        logger.info(
+            f"📈 Projection calculée : {len(df_base)} lignes (année × catégorie), backlog {backlog_km:.1f} km"
+        )
 
         current_year = datetime.now().year
 
