@@ -72,6 +72,7 @@ def preparer_table(db_url: str) -> dict:
                 )
             )
         except psycopg.errors.InsufficientPrivilege:
+            # Compte non propriétaire de la table : le droit est revérifié juste après.
             pass
         cur.execute(verif, (role,))
         lisible = cur.fetchone()[0]
