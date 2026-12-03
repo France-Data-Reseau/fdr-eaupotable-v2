@@ -39,13 +39,28 @@ cp .env.example .env
 
 Paramètres DB ajoutés :
 - `POSTGRES_READONLY_USER` / `POSTGRES_READONLY_PASSWORD` : rôle PostgreSQL en lecture seule, créé en plus du `POSTGRES_USER`.
+- `POSTGRES_SYNC_PASSWORD` : mot de passe obligatoire du rôle PostgreSQL `FDR_SYNC`, à remplacer par un secret fort avant le démarrage.
 - `PGSSLMODE=require` : force les clients à utiliser TLS.
 - `POSTGRES_TLS_CN` / `POSTGRES_TLS_DAYS` : paramètres du certificat auto-signé généré au premier démarrage.
 
 La base PostgreSQL est exposée sur le port `POSTGRES_EXTERNAL_PORT` (5432 par défaut) et refuse explicitement toute connexion TCP non chiffrée (`hostnossl ... reject`).
 Pour un client externe, utilisez un DSN avec `sslmode=require`.
 
-Note importante : les scripts d'initialisation PostgreSQL (certificat TLS + utilisateur lecture seule) ne s'exécutent qu'à la création initiale du volume de données.
+Le certificat TLS est généré s'il est absent. Le rôle de lecture seule est créé uniquement à l'initialisation du volume de données.
+
+La table `public.acces_collectivite` et le rôle de connexion `FDR_SYNC` sont préparés à chaque démarrage du service PostgreSQL, y compris sur un volume existant, avant l'ouverture des connexions réseau. La création est idempotente et conserve les données existantes. Aucune préparation n'est effectuée par les tâches ETL ni par un simple redémarrage du service web ou worker.
+
+La table contient les colonnes `email` et `siren` (neuf chiffres), avec une clé primaire composée. `FDR_SYNC` dispose uniquement de `SELECT`, `INSERT`, `UPDATE` et `DELETE` sur cette table, ainsi que des droits de connexion et d'utilisation du schéma nécessaires. Aucun droit `CREATE` sur le schéma n'est ajouté. Le rôle `POSTGRES_READONLY_USER` conserve son accès en lecture pour Superset.
+
+Le script `docker/postgres/initdb/20-create-acces-collectivite.sh` applique aussi le mot de passe configuré à chaque démarrage. Une erreur de préparation empêche le démarrage de PostgreSQL. Après ajout ou modification de `POSTGRES_SYNC_PASSWORD` dans `.env`, recréez le conteneur pour actualiser son environnement (sans supprimer le volume) :
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --force-recreate db
+```
+
+Utilisez `docker-compose.dev.yml` à la place du fichier de production en développement. Pour une connexion externe, le nom du rôle est exactement `FDR_SYNC` (en majuscules).
+
+Le test d'intégration `bash tests/test_postgres_startup.sh` vérifie la création, les droits et la conservation des données après redémarrage dans un conteneur PostgreSQL isolé, supprimé à la fin (Docker requis).
 
 ### 2. Démarrage (Mode Développement)
 Ce mode active le **hot-reload** (Flask debug) et monte votre code local dans les conteneurs.

@@ -1,7 +1,6 @@
 import logging
 
 from fdr_etl.core.config import Config
-from fdr_etl.etl.acces_collectivite import preparer_table
 from fdr_etl.etl.load import load_file_to_db
 from fdr_etl.etl.transform import run_transformations
 from fdr_etl.etl.validate import validate_file
@@ -113,14 +112,6 @@ def run_integration_task(
             "status": "error",
             "message": f"Les transformations ont échoué : {str(e)}",
         }
-
-    # 4. Table acces_collectivite
-    try:
-        preparer_table(db_url)
-    except Exception as e:
-        logger.exception(
-            f"Préparation de acces_collectivite impossible (non bloquant) : {e}"
-        )
 
     logger.info("Pipeline d'intégration terminé avec succès.")
     return {

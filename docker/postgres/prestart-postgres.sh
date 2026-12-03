@@ -26,4 +26,29 @@ if [[ ! -f "${CERT_FILE}" || ! -f "${KEY_FILE}" ]]; then
   chown postgres:postgres "${KEY_FILE}" "${CERT_FILE}"
 fi
 
+# Sur un volume neuf, l'entrypoint officiel exécute les scripts initdb dans l'ordre.
+# Sur un volume existant, il les ignore : on rejoue uniquement le script 20
+# pour préparer la table et le rôle FDR_SYNC sans reprovisionner le rôle de lecture seule.
+# Le serveur temporaire de l'image utilise un socket local, sans écoute TCP,
+# pour terminer cette préparation avant le démarrage normal.
+source /usr/local/bin/docker-entrypoint.sh
+
+if [[ "${1:-}" == postgres ]] && ! _pg_want_help "$@"; then
+  docker_setup_env
+  docker_create_db_directories
+  if [[ "$(id -u)" == 0 ]]; then
+    exec gosu postgres bash "${BASH_SOURCE[0]}" "$@"
+  fi
+
+  if [[ -n "${DATABASE_ALREADY_EXISTS}" ]]; then
+    export PGPASSWORD="${PGPASSWORD:-${POSTGRES_PASSWORD}}"
+    docker_temp_server_start "$@"
+    trap docker_temp_server_stop EXIT
+    bash /docker-entrypoint-initdb.d/20-create-acces-collectivite.sh
+    docker_temp_server_stop
+    trap - EXIT
+    unset PGPASSWORD
+  fi
+fi
+
 exec /usr/local/bin/docker-entrypoint.sh "$@"
