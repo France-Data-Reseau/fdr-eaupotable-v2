@@ -62,6 +62,10 @@ Utilisez `docker-compose.dev.yml` à la place du fichier de production en dével
 
 Le test d'intégration `bash tests/test_postgres_startup.sh` vérifie la création, les droits et la conservation des données après redémarrage dans un conteneur PostgreSQL isolé, supprimé à la fin (Docker requis).
 
+### Synchronisation des accès depuis Grist
+
+Le workflow importable [n8n/sync-acces-collectivite.json](./n8n/sync-acces-collectivite.json) remplace les accès PostgreSQL depuis Grist à la demande, avec le rôle `FDR_SYNC`. La [procédure de configuration](./n8n/README.md) décrit les credentials n8n Community et le lien Grist qui ouvre une page de confirmation, sans connexion à n8n : la synchronisation ne démarre qu'au clic sur son bouton. Le remplacement est atomique (une seule requête SQL) ; une source vide ou invalide est refusée sans modifier les accès existants.
+
 ### 2. Démarrage (Mode Développement)
 Ce mode active le **hot-reload** (Flask debug) et monte votre code local dans les conteneurs.
 ```bash

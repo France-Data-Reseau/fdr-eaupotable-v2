@@ -1,0 +1,443 @@
+{
+  "name": "Grist vers PostgreSQL - acces_collectivite",
+  "nodes": [
+    {
+      "parameters": {
+        "multipleMethods": true,
+        "httpMethod": [
+          "GET",
+          "POST"
+        ],
+        "path": "grist-sync-acces-collectivite",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "78a718e2-1d09-46db-b998-48b6b9d94c1d",
+      "name": "Lien Grist",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "174775b6-99d1-4f78-9a5f-f33e1443c53f",
+      "notesInFlow": true,
+      "notes": "GET (clic sur le lien Grist) : affiche seulement une page de confirmation. POST (bouton de cette page) : lance la synchronisation. Pas de credential : le jeton ?jeton=... est vérifié par Configuration."
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const config = {\n  jetonDeclenchement: 'A_RENSEIGNER',\n  gristBaseUrl: 'https://grist.example.invalid',\n  gristDocumentId: 'A_RENSEIGNER',\n  gristTableId: 'Acces_collectivite',\n  emailColumnId: 'email',\n  sirenColumnId: 'siren',\n};\n\nif (config.jetonDeclenchement === 'A_RENSEIGNER' || config.jetonDeclenchement.length < 32) {\n  throw new Error('Configuration incomplete - definissez un jeton de declenchement d au moins 32 caracteres.');\n}\n// Comparaison en temps constant pour ne pas reveler le jeton par le temps de reponse.\n// $input : la requete arrive par la sortie GET ou POST du webhook.\nconst requete = $input.first().json;\nconst recu = String(requete.query?.jeton ?? '');\nconst attendu = config.jetonDeclenchement;\nlet difference = recu.length ^ attendu.length;\nfor (let i = 0; i < attendu.length; i++) {\n  difference |= (recu.charCodeAt(i) || 0) ^ attendu.charCodeAt(i);\n}\nif (difference !== 0) {\n  throw new Error('Acces refuse - lien de synchronisation invalide.');\n}\n\nif (config.gristBaseUrl.includes('example.invalid') || config.gristDocumentId === 'A_RENSEIGNER') {\n  throw new Error('Renseignez la configuration Grist avant de synchroniser.');\n}\nif (!/^https:\\/\\/[^\\s?#]+$/.test(config.gristBaseUrl)) {\n  throw new Error('L URL Grist doit utiliser HTTPS, sans parametres ni fragment.');\n}\nfor (const key of ['gristDocumentId', 'gristTableId', 'emailColumnId', 'sirenColumnId']) {\n  if (typeof config[key] !== 'string' || !config[key].trim()) {\n    throw new Error(`Configuration Grist manquante - ${key}.`);\n  }\n}\nif (config.emailColumnId === config.sirenColumnId) {\n  throw new Error('Les identifiants des colonnes email et siren doivent etre distincts.');\n}\n\nconst baseUrl = config.gristBaseUrl.replace(/\\/+$/, '');\n// Seul le bouton de la page de confirmation envoie ce champ (POST). Un simple\n// affichage du lien, y compris par un outil d'apercu, ne lance donc rien.\nconst confirme = requete.body?.confirmation === 'oui';\nreturn [{ json: {\n  confirme,\n  jeton: recu,\n  emailColumnId: config.emailColumnId,\n  sirenColumnId: config.sirenColumnId,\n  recordsUrl: `${baseUrl}/api/docs/${encodeURIComponent(config.gristDocumentId)}/tables/${encodeURIComponent(config.gristTableId)}/records`,\n} }];"
+      },
+      "id": "cbcab41c-3c71-4237-a848-98c31f18653b",
+      "name": "Configuration",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "notesInFlow": true,
+      "notes": "Modifier les six valeurs du bloc config, dont jetonDeclenchement (secret aléatoire, ex. openssl rand -hex 32). Identifiants techniques Grist, pas les libellés.",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "5b0c1f7e-8a3d-4c2e-9f61-0d7e2a4b6c81",
+              "leftValue": "={{ $json.confirme }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "2c9e4a17-6b3f-4d58-8e20-7f1a3b5c9d04",
+      "name": "Confirmation recue ?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        480,
+        0
+      ],
+      "notesInFlow": true,
+      "notes": "Vrai : clic sur le bouton de confirmation (POST), la synchronisation continue. Faux : simple ouverture du lien, seule la page de confirmation est renvoyée."
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.recordsUrl }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "id": "ee04a8dd-8628-4a18-bc5a-7ff3c4061df0",
+      "name": "Lire toute la table Grist",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        720,
+        0
+      ],
+      "notesInFlow": true,
+      "notes": "Associer un AUTRE credential Header Auth : Authorization = Bearer <clé API Grist>. Lecture complète sans filtre ni limite ; une erreur HTTP arrête le workflow.",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\nif (items.length !== 1 || !Array.isArray(items[0].json.records)) {\n  throw new Error('Reponse Grist invalide - un objet contenant records est attendu.');\n}\nconst records = items[0].json.records;\nif (records.length === 0) {\n  throw new Error('Synchronisation refusee - la table Grist est vide. PostgreSQL est conserve.');\n}\nconst config = $('Configuration').first().json;\nconst rows = [];\nconst seen = new Set();\nfor (const [index, record] of records.entries()) {\n  const label = `ligne Grist ${record?.id ?? index + 1}`;\n  if (!record || typeof record.fields !== 'object' || record.fields === null || Array.isArray(record.fields)) {\n    throw new Error(`Donnees invalides pour la ${label} - fields est attendu.`);\n  }\n  const rawEmail = record.fields[config.emailColumnId];\n  const rawSiren = record.fields[config.sirenColumnId];\n  if (typeof rawEmail !== 'string' || typeof rawSiren !== 'string') {\n    throw new Error(`Donnees invalides pour la ${label} - email et siren doivent etre du texte.`);\n  }\n  const email = rawEmail.trim();\n  const siren = rawSiren.trim();\n  if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) {\n    throw new Error(`Email invalide pour la ${label}.`);\n  }\n  if (!/^[0-9]{9}$/.test(siren)) {\n    throw new Error(`SIREN invalide pour la ${label} - neuf chiffres sont requis.`);\n  }\n  const key = JSON.stringify([email, siren]);\n  if (seen.has(key)) {\n    throw new Error(`Couple email/SIREN en doublon pour la ${label}.`);\n  }\n  seen.add(key);\n  rows.push({ email, siren });\n}\nreturn [{ json: { rowsJson: JSON.stringify(rows) } }];"
+      },
+      "id": "bb683e8d-0d22-49dc-a4de-6adff8a38f09",
+      "name": "Valider avant remplacement",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        0
+      ],
+      "notesInFlow": true,
+      "notes": "Refuse une table vide, toute ligne invalide et les doublons. SIREN au format texte pour conserver les zéros initiaux. Aucune écriture avant validation complète.",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH source AS (\n  SELECT email, siren\n  FROM jsonb_to_recordset($1::jsonb) AS s(email text, siren text)\n),\ndeleted AS (\n  DELETE FROM public.acces_collectivite AS t\n  WHERE EXISTS (SELECT 1 FROM source)\n    AND NOT EXISTS (\n      SELECT 1 FROM source AS s WHERE s.email = t.email AND s.siren = t.siren\n    )\n  RETURNING 1\n),\ninserted AS (\n  INSERT INTO public.acces_collectivite (email, siren)\n  SELECT email, siren FROM source\n  ON CONFLICT (email, siren) DO NOTHING\n  RETURNING 1\n)\nSELECT\n  true AS succes,\n  'Synchronisation terminee.' AS message,\n  (SELECT count(*)::integer FROM source) AS lignes_source,\n  (SELECT count(*)::integer FROM inserted) AS lignes_ajoutees,\n  (SELECT count(*)::integer FROM deleted) AS lignes_supprimees,\n  CURRENT_TIMESTAMP AS synchronise_le;",
+        "options": {
+          "queryReplacement": "={{ [$json.rowsJson] }}",
+          "connectionTimeout": 30
+        }
+      },
+      "id": "ae148656-ad81-4651-b1a3-8348a165dc53",
+      "name": "Remplacer acces_collectivite",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1200,
+        0
+      ],
+      "notesInFlow": true,
+      "notes": "Credential Postgres : utilisateur FDR_SYNC, mot de passe POSTGRES_SYNC_PASSWORD. Une seule instruction SQL atomique : suppression des couples absents de Grist et ajout des nouveaux. En cas d'erreur, rien n'est modifié.",
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const r = $input.first().json;\nconst date = new Date(r.synchronise_le).toLocaleString('fr-FR', { timeZone: 'Europe/Paris' });\nconst html = `<!doctype html><html lang=\"fr\"><head><meta charset=\"utf-8\"><title>Synchronisation terminee</title>\n<style>body{font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.5}h1{font-size:1.4rem} h1{color:#1a7f37}</style></head><body>\n<h1>Synchronisation terminée</h1>\n<ul>\n<li>Accès dans Grist : ${Number(r.lignes_source)}</li>\n<li>Accès ajoutés : ${Number(r.lignes_ajoutees)}</li>\n<li>Accès supprimés : ${Number(r.lignes_supprimees)}</li>\n</ul>\n<p>Le ${date}. Vous pouvez fermer cet onglet.</p></body></html>`;\nreturn [{ json: { html } }];"
+      },
+      "id": "5d1f6a3e-2b8c-4d7e-9f10-3a2b4c5d6e7f",
+      "name": "Page de succes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        }
+      },
+      "id": "7f3b8c50-4d0e-4f90-b122-5c4d6e7f8091",
+      "name": "Repondre succes",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1680,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const item = $input.first()?.json ?? {};\nlet brut = typeof item.error === 'string' ? item.error\n  : (item.error?.message ?? item.message ?? 'Erreur inconnue.');\nbrut = String(brut).replace(/\\s*\\[line \\d+\\]$/, '');\nconst http = /^(\\d{3}) - /.exec(brut);\nif (http) {\n  brut = `Lecture de la table Grist impossible (HTTP ${http[1]}). Verifiez l URL, le document, la table et la cle API.`;\n}\nif (brut.length > 300) brut = `${brut.slice(0, 300)}...`;\nconst echapper = (texte) => String(texte).replace(/[&<>\"']/g,\n  (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));\nconst statusCode = /^Acces refuse -/.test(brut) ? 403 : 500;\nconst conseil = statusCode === 403\n  ? 'Utilisez le lien a jour depuis le document Grist.'\n  : 'Corrigez la cause puis cliquez a nouveau sur le lien.';\nconst html = `<!doctype html><html lang=\"fr\"><head><meta charset=\"utf-8\"><title>Synchronisation refusee</title>\n<style>body{font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.5}h1{font-size:1.4rem} h1{color:#cf222e}</style></head><body>\n<h1>Synchronisation non effectuée</h1>\n<p>${echapper(brut)}</p>\n<p>Les accès PostgreSQL n'ont pas été modifiés. ${conseil}</p>\n</body></html>`;\nreturn [{ json: { html, statusCode } }];"
+      },
+      "id": "6e2a7b4f-3c9d-4e8f-a011-4b3c5d6e7f80",
+      "name": "Page d'erreur",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode }}",
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        }
+      },
+      "id": "804c9d61-5e1f-4a01-c233-6d5e7f8091a2",
+      "name": "Repondre erreur",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1680,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const { jeton } = $input.first().json;\nconst echapper = (texte) => String(texte).replace(/[&<>\"']/g,\n  (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]));\nconst action = echapper(`?jeton=${encodeURIComponent(jeton)}`);\nconst html = `<!doctype html><html lang=\"fr\"><head><meta charset=\"utf-8\"><meta name=\"robots\" content=\"noindex\">\n<title>Confirmer la synchronisation</title>\n<style>body{font-family:system-ui,sans-serif;max-width:40rem;margin:3rem auto;padding:0 1rem;line-height:1.5}h1{font-size:1.4rem}button{font-size:1rem;padding:.6rem 1.2rem;cursor:pointer}</style></head><body>\n<h1>Synchroniser les accès depuis Grist ?</h1>\n<p>Les accès PostgreSQL vont être remplacés par le contenu actuel de la table Grist : les accès absents de Grist seront <strong>supprimés</strong>, les nouveaux seront ajoutés.</p>\n<p>Rien n'a encore été modifié.</p>\n<form method=\"post\" action=\"${action}\" onsubmit=\"this.querySelector('button').disabled=true\">\n<input type=\"hidden\" name=\"confirmation\" value=\"oui\">\n<button type=\"submit\">Lancer la synchronisation</button>\n</form>\n<p>Pour annuler, fermez simplement cet onglet.</p></body></html>`;\nreturn [{ json: { html } }];"
+      },
+      "id": "9a4d2e61-0c7b-4f38-b5a2-1e6c8d3f7a90",
+      "name": "Page de confirmation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        -280
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "text",
+        "responseBody": "={{ $json.html }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Content-Type",
+                "value": "text/html; charset=utf-8"
+              },
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              },
+              {
+                "name": "Referrer-Policy",
+                "value": "no-referrer"
+              }
+            ]
+          }
+        }
+      },
+      "id": "b3e7f150-2d8a-4c69-9e14-6f0a2b7c4d85",
+      "name": "Repondre confirmation",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        960,
+        -280
+      ]
+    }
+  ],
+  "connections": {
+    "Lien Grist": {
+      "main": [
+        [
+          {
+            "node": "Configuration",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Configuration",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Configuration": {
+      "main": [
+        [
+          {
+            "node": "Confirmation recue ?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Page d'erreur",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Lire toute la table Grist": {
+      "main": [
+        [
+          {
+            "node": "Valider avant remplacement",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Page d'erreur",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valider avant remplacement": {
+      "main": [
+        [
+          {
+            "node": "Remplacer acces_collectivite",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Page d'erreur",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Remplacer acces_collectivite": {
+      "main": [
+        [
+          {
+            "node": "Page de succes",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Page d'erreur",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Page de succes": {
+      "main": [
+        [
+          {
+            "node": "Repondre succes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Page d'erreur": {
+      "main": [
+        [
+          {
+            "node": "Repondre erreur",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirmation recue ?": {
+      "main": [
+        [
+          {
+            "node": "Lire toute la table Grist",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Page de confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Page de confirmation": {
+      "main": [
+        [
+          {
+            "node": "Repondre confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none",
+    "saveManualExecutions": false
+  },
+  "pinData": {},
+  "tags": []
+}
